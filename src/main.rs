@@ -33,28 +33,31 @@ fn print_usage_and_exit(name: &str, conf: &str) {
     exit(1);
 }
 
-fn parse_arg() -> String {
-    let mut conf_file = String::from("config.json");
+struct Args {
+    conf_file: String,
+    proxy_only: bool,
+}
+
+fn parse_arg() -> Args {
+    let conf_file = String::from("config.json");
     let mut args = env::args();
     let name = args.next().unwrap();
-    match args.len() {
-        0 => {}
-        1 => {
-            let arg = args.next().unwrap();
-            match arg.as_str() {
-                "-h" | "--help" => {
-                    print_usage_and_exit(&name, &conf_file);
-                }
-                _ => {
-                    conf_file = arg;
-                }
-            }
-        }
-        _ => {
-            print_usage_and_exit(&name, &conf_file);
-        }
+    let rest: Vec<String> = args.collect();
+
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage:\n\t{} [config.json] [--proxy-only]", name);
+        println!("\n  --proxy-only   Start SOCKS5/DNS proxy only (no WG, no root needed)");
+        exit(0);
     }
-    conf_file
+
+    let proxy_only = rest.iter().any(|a| a == "--proxy-only");
+    let conf_file = rest
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .cloned()
+        .unwrap_or(conf_file);
+
+    Args { conf_file, proxy_only }
 }
 
 pub const EPERM: i32 = 1;
@@ -105,9 +108,16 @@ async fn connect_with_retry(c: &mut Client, max_retries: u32) -> Result<WgConf> 
 async fn run() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     print_version();
+
+    let args = parse_arg();
+
+    if args.proxy_only {
+        return run_proxy_only(&args.conf_file).await;
+    }
+
     check_privilege();
 
-    let conf_file = parse_arg();
+    let conf_file = args.conf_file;
     let mut conf = Config::from_file(&conf_file)
         .await
         .context("failed to load config")?;
@@ -296,6 +306,75 @@ async fn run() -> Result<()> {
         log::info!("reconnected successfully!");
         current_wg_conf = new_conf;
     }
+}
+
+/// Run proxy-only mode: no WireGuard, no root required.
+/// Reads proxy/dns port config from config.json, then starts SOCKS5 + DNS proxy.
+/// Assumes WG tunnel (or any route) is already established by other means.
+async fn run_proxy_only(conf_file: &str) -> Result<()> {
+    // Try to load config for port/domain settings; fall back to defaults
+    let (socks5_port, http_port, dns_port, proxy_domains, vpn_dns) =
+        match Config::from_file(conf_file).await {
+            Ok(conf) => {
+                let vpn_dns = format!(
+                    "{}:53",
+                    conf.server
+                        .as_deref()
+                        .unwrap_or("10.8.8.18")
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split(':')
+                        .next()
+                        .unwrap_or("10.8.8.18")
+                );
+                // Default VPN DNS for bytedance
+                let vpn_dns = "10.8.8.18:53".to_string();
+                (
+                    conf.proxy_port.unwrap_or(1080),
+                    conf.http_proxy_port,
+                    conf.dns_port.unwrap_or(5353),
+                    conf.proxy_domains.unwrap_or_default(),
+                    vpn_dns,
+                )
+            }
+            Err(e) => {
+                log::warn!("could not load config ({}), using defaults", e);
+                (1080, None, 5353, vec![], "10.8.8.18:53".to_string())
+            }
+        };
+
+    let socks5_listen: SocketAddr = format!("127.0.0.1:{}", socks5_port).parse().unwrap();
+    let dns_listen: SocketAddr = format!("127.0.0.1:{}", dns_port).parse().unwrap();
+
+    // Print Clash config snippet
+    proxy::print_clash_proxy_config(socks5_port, http_port);
+    dns_proxy::print_clash_dns_config(dns_port, &proxy_domains);
+
+    // Start DNS proxy
+    {
+        let pd = proxy_domains.clone();
+        let vd = vpn_dns.clone();
+        tokio::spawn(async move {
+            if let Err(e) = dns_proxy::run_dns_proxy(dns_listen, vd, pd).await {
+                log::error!("[dns-proxy] {}", e);
+            }
+        });
+    }
+
+    // Start HTTP proxy (optional)
+    if let Some(hp) = http_port {
+        let http_listen: SocketAddr = format!("127.0.0.1:{}", hp).parse().unwrap();
+        tokio::spawn(async move {
+            if let Err(e) = proxy::run_http_proxy(http_listen).await {
+                log::error!("[http-proxy] {}", e);
+            }
+        });
+    }
+
+    // Start SOCKS5 proxy (blocking)
+    log::info!("proxy-only mode: SOCKS5 on {} (no WG, no root needed)", socks5_listen);
+    proxy::run_socks5_proxy(socks5_listen).await?;
+    Ok(())
 }
 
 async fn send_webhook_notify(url: &str, action: &str) {
