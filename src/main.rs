@@ -157,6 +157,7 @@ async fn run() -> Result<()> {
 
     let with_wg_log = conf.debug_wg.unwrap_or_default();
     let notify_url = conf.notify_url.clone();
+    let macos_resolver = conf.macos_resolver.unwrap_or(false);
 
     let mut c = Client::new(conf).context("failed to initialize client")?;
 
@@ -178,7 +179,10 @@ async fn run() -> Result<()> {
     add_routes_macos(&name, &wg_conf.route).await;
 
     // Write /etc/resolver/ entries so macOS routes ByteDance domain DNS to VPN DNS
-    setup_macos_resolver(&wg_conf.dns, &proxy_domains).await;
+    // Only enabled if explicitly set in config (macos_resolver: true)
+    if macos_resolver {
+        setup_macos_resolver(&wg_conf.dns, &proxy_domains).await;
+    }
 
     #[cfg(target_os = "macos")]
     let mut dns_manager = DNSManager::new();
@@ -193,7 +197,8 @@ async fn run() -> Result<()> {
     // ---- Start proxy services ----
     let vpn_dns = wg_conf.dns.clone();
     let dns_listen: SocketAddr = format!("127.0.0.1:{}", dns_port).parse().unwrap();
-    let socks5_listen: SocketAddr = format!("127.0.0.1:{}", socks5_port).parse().unwrap();
+    // Bind SOCKS5/HTTP to all interfaces so LAN devices can use it
+    let socks5_listen: SocketAddr = format!("0.0.0.0:{}", socks5_port).parse().unwrap();
 
     {
         let proxy_domains_clone = proxy_domains.clone();
@@ -212,7 +217,7 @@ async fn run() -> Result<()> {
     });
 
     if let Some(hp) = http_port {
-        let http_listen: SocketAddr = format!("127.0.0.1:{}", hp).parse().unwrap();
+        let http_listen: SocketAddr = format!("0.0.0.0:{}", hp).parse().unwrap();
         tokio::spawn(async move {
             if let Err(e) = proxy::run_http_proxy(http_listen).await {
                 log::error!("[http-proxy] error: {}", e);
@@ -251,7 +256,9 @@ async fn run() -> Result<()> {
             if let Err(e) = c.disconnect_vpn(&current_wg_conf).await {
                 log::warn!("failed to disconnect vpn: {}", e);
             }
-            cleanup_macos_resolver(&proxy_domains).await;
+            if macos_resolver {
+                cleanup_macos_resolver(&proxy_domains).await;
+            }
             wg::stop_wg_go();
             #[cfg(target_os = "macos")]
             if use_vpn_dns {
@@ -352,7 +359,7 @@ async fn run_proxy_only(conf_file: &str) -> Result<()> {
             }
         };
 
-    let socks5_listen: SocketAddr = format!("127.0.0.1:{}", socks5_port).parse().unwrap();
+    let socks5_listen: SocketAddr = format!("0.0.0.0:{}", socks5_port).parse().unwrap();
     let dns_listen: SocketAddr = format!("127.0.0.1:{}", dns_port).parse().unwrap();
 
     // Print Clash config snippet
@@ -372,7 +379,7 @@ async fn run_proxy_only(conf_file: &str) -> Result<()> {
 
     // Start HTTP proxy (optional)
     if let Some(hp) = http_port {
-        let http_listen: SocketAddr = format!("127.0.0.1:{}", hp).parse().unwrap();
+        let http_listen: SocketAddr = format!("0.0.0.0:{}", hp).parse().unwrap();
         tokio::spawn(async move {
             if let Err(e) = proxy::run_http_proxy(http_listen).await {
                 log::error!("[http-proxy] {}", e);

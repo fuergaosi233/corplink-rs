@@ -1,0 +1,8 @@
+target/
+.git/
+# macOS-compiled libwg binaries (will be rebuilt for Linux in Docker)
+libwg/libwg.a
+libwg/build.ps1
+config.json
+*_cookies.json
+/tmp/

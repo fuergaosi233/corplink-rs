@@ -54,6 +54,8 @@ pub struct Config {
     pub proxy_domains: Option<Vec<String>>,
     pub notify_url: Option<String>,
     pub auto_reconnect: Option<bool>,
+    /// Write /etc/resolver/<domain> files on macOS (requires root). Default: false.
+    pub macos_resolver: Option<bool>,
 }
 
 impl fmt::Display for Config {
