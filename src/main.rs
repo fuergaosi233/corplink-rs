@@ -2,6 +2,8 @@ mod api;
 mod client;
 mod config;
 mod dns;
+mod dns_proxy;
+mod proxy;
 mod qrcode;
 mod resp;
 mod state;
@@ -17,9 +19,11 @@ use is_elevated;
 use dns::DNSManager;
 
 use std::env;
+use std::net::SocketAddr;
 use std::process::exit;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
+use tokio::time::{sleep, Duration};
 
 use client::Client;
 use config::{Config, WgConf};
@@ -32,12 +36,10 @@ fn print_usage_and_exit(name: &str, conf: &str) {
 fn parse_arg() -> String {
     let mut conf_file = String::from("config.json");
     let mut args = env::args();
-    // pop name
     let name = args.next().unwrap();
     match args.len() {
         0 => {}
         1 => {
-            // pop arg
             let arg = args.next().unwrap();
             match arg.as_str() {
                 "-h" | "--help" => {
@@ -67,11 +69,41 @@ async fn main() {
     }
 }
 
-async fn run() -> Result<()> {
-    // NOTE: If you want to debug, you should set `RUST_LOG` env to `debug` and run corplink-rs in root
-    //  because `check_privilege` will call sudo and drop env if you're not root
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+/// Connect (or reconnect) to VPN: login if needed, then connect and return WgConf
+async fn connect_with_retry(c: &mut Client, max_retries: u32) -> Result<WgConf> {
+    let mut logout_retry = true;
+    let mut attempt = 0u32;
+    loop {
+        if c.need_login() {
+            log::info!("not logged in, trying to login...");
+            c.login().await.context("login failed")?;
+            log::info!("login success");
+        }
+        log::info!("trying to connect VPN (attempt {})...", attempt + 1);
+        match c.connect_vpn().await {
+            Ok(conf) => return Ok(conf),
+            Err(e) => {
+                let msg = e.to_string();
+                if logout_retry && msg.contains("logout") {
+                    log::warn!("session expired, retrying login: {}", e);
+                    logout_retry = false;
+                    continue;
+                }
+                attempt += 1;
+                if max_retries > 0 && attempt >= max_retries {
+                    return Err(e);
+                }
+                log::warn!("connect failed (attempt {}): {}, retrying in 5s...", attempt, e);
+                sleep(Duration::from_secs(5)).await;
+                // reset logout_retry for next cycle
+                logout_retry = true;
+            }
+        }
+    }
+}
 
+async fn run() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     print_version();
     check_privilege();
 
@@ -83,6 +115,13 @@ async fn run() -> Result<()> {
         .interface_name
         .clone()
         .context("interface name missing in config")?;
+
+    // proxy + dns config
+    let socks5_port = conf.proxy_port.unwrap_or(1080);
+    let http_port = conf.http_proxy_port;
+    let dns_port = conf.dns_port.unwrap_or(5353);
+    let proxy_domains = conf.proxy_domains.clone().unwrap_or_default();
+    let auto_reconnect = conf.auto_reconnect.unwrap_or(true);
 
     #[cfg(target_os = "macos")]
     let use_vpn_dns = conf.use_vpn_dns.unwrap_or(false);
@@ -103,110 +142,174 @@ async fn run() -> Result<()> {
             resp.domain
         );
         conf.server = Some(resp.domain);
-        conf.save()
-            .await
-            .context("failed to persist company server")?;
+        conf.save().await.context("failed to persist company server")?;
     }
 
     let with_wg_log = conf.debug_wg.unwrap_or_default();
-    let mut c = Client::new(conf).context("failed to initialize client")?;
-    let mut logout_retry = true;
-    let wg_conf: Option<WgConf>;
+    let notify_url = conf.notify_url.clone();
 
-    loop {
-        if c.need_login() {
-            log::info!("not login yet, try to login");
-            c.login().await.context("login failed")?;
-            log::info!("login success");
-        }
-        log::info!("try to connect");
-        match c.connect_vpn().await {
-            Ok(conf) => {
-                wg_conf = Some(conf);
-                break;
-            }
-            Err(e) => {
-                if logout_retry && e.to_string().contains("logout") {
-                    // e contains detail message, so just print it out
-                    log::warn!("{}", e);
-                    logout_retry = false;
-                    continue;
-                } else {
-                    return Err(e);
-                }
-            }
-        };
-    }
-    log::info!("start wg-corplink for {}", &name);
-    let wg_conf = wg_conf.ok_or_else(|| anyhow!("wg conf missing after connect loop"))?;
-    let protocol = wg_conf.protocol;
-    wg::start_wg_go(&name, protocol, with_wg_log)
+    let mut c = Client::new(conf).context("failed to initialize client")?;
+
+    // ---- Initial connect ----
+    let wg_conf = connect_with_retry(&mut c, 5).await?;
+
+    // ---- Start WG ----
+    log::info!("starting wg-corplink for {}", &name);
+    wg::start_wg_go(&name, wg_conf.protocol, with_wg_log)
         .with_context(|| format!("failed to start wg-corplink for {}", name))?;
+
     let mut uapi = wg::UAPIClient { name: name.clone() };
     uapi.config_wg(&wg_conf)
         .await
-        .with_context(|| format!("failed to config interface with uapi for {name}"))?;
+        .with_context(|| format!("failed to config wg interface for {name}"))?;
 
     #[cfg(target_os = "macos")]
     let mut dns_manager = DNSManager::new();
 
     #[cfg(target_os = "macos")]
     if use_vpn_dns {
-        match dns_manager.set_dns(vec![&wg_conf.dns], vec![]) {
-            Ok(_) => {}
-            Err(err) => {
-                log::warn!("failed to set dns: {}", err);
-            }
+        if let Err(err) = dns_manager.set_dns(vec![&wg_conf.dns], vec![]) {
+            log::warn!("failed to set dns: {}", err);
         }
     }
 
-    let mut exit_code = 0;
-    tokio::select! {
-        // handle signal
-        _ = async {
-            match tokio::signal::ctrl_c().await {
-                Ok(_) => {},
+    // ---- Start proxy services ----
+    let vpn_dns = wg_conf.dns.clone();
+    let dns_listen: SocketAddr = format!("127.0.0.1:{}", dns_port).parse().unwrap();
+    let socks5_listen: SocketAddr = format!("127.0.0.1:{}", socks5_port).parse().unwrap();
+
+    {
+        let proxy_domains_clone = proxy_domains.clone();
+        let vpn_dns_clone = vpn_dns.clone();
+        tokio::spawn(async move {
+            if let Err(e) = dns_proxy::run_dns_proxy(dns_listen, vpn_dns_clone, proxy_domains_clone).await {
+                log::error!("[dns-proxy] error: {}", e);
+            }
+        });
+    }
+
+    tokio::spawn(async move {
+        if let Err(e) = proxy::run_socks5_proxy(socks5_listen).await {
+            log::error!("[socks5] error: {}", e);
+        }
+    });
+
+    if let Some(hp) = http_port {
+        let http_listen: SocketAddr = format!("127.0.0.1:{}", hp).parse().unwrap();
+        tokio::spawn(async move {
+            if let Err(e) = proxy::run_http_proxy(http_listen).await {
+                log::error!("[http-proxy] error: {}", e);
+            }
+        });
+    }
+
+    // ---- Print Clash config ----
+    proxy::print_clash_proxy_config(socks5_port, http_port);
+    dns_proxy::print_clash_dns_config(dns_port, &proxy_domains);
+
+    // ---- Main loop with reconnect ----
+    let mut current_wg_conf = wg_conf;
+    loop {
+        let wg_timed_out = tokio::select! {
+            _ = async {
+                match tokio::signal::ctrl_c().await {
+                    Ok(_) => {},
+                    Err(e) => log::warn!("failed to receive signal: {}", e),
+                }
+                log::info!("ctrl+c received");
+            } => {
+                false // clean exit
+            },
+            _ = async {
+                uapi.check_wg_connection().await;
+                log::warn!("WG handshake timeout");
+            } => {
+                true // need reconnect
+            },
+        };
+
+        if !wg_timed_out {
+            // clean shutdown (Ctrl+C)
+            log::info!("disconnecting vpn...");
+            if let Err(e) = c.disconnect_vpn(&current_wg_conf).await {
+                log::warn!("failed to disconnect vpn: {}", e);
+            }
+            wg::stop_wg_go();
+            #[cfg(target_os = "macos")]
+            if use_vpn_dns {
+                if let Err(err) = dns_manager.restore_dns() {
+                    log::warn!("failed to restore dns: {}", err);
+                }
+            }
+            log::info!("graceful exit");
+            return Ok(());
+        }
+
+        // WG timed out
+        if !auto_reconnect {
+            log::error!("WG connection lost, auto_reconnect is disabled, exiting");
+            wg::stop_wg_go();
+            exit(ETIMEDOUT);
+        }
+
+        log::info!("WG connection lost, attempting reconnect...");
+
+        // Try to disconnect cleanly
+        if let Err(e) = c.disconnect_vpn(&current_wg_conf).await {
+            log::warn!("disconnect before reconnect failed: {}", e);
+        }
+
+        // Send webhook notification if configured
+        if let Some(ref url) = notify_url {
+            send_webhook_notify(url, "reconnecting").await;
+        }
+
+        // Reconnect loop
+        let new_conf = loop {
+            match connect_with_retry(&mut c, 3).await {
+                Ok(conf) => break conf,
                 Err(e) => {
-                    log::warn!("failed to receive signal: {}",e);
-                },
+                    log::warn!("reconnect failed: {}, retrying in 10s...", e);
+                    sleep(Duration::from_secs(10)).await;
+                }
             }
-            log::info!("ctrl+c received");
-        } => {},
+        };
 
-        // keep alive
-        // _ = c.keep_alive_vpn(&wg_conf, 60) => {
-        //     exit_code = ETIMEDOUT;
-        // },
+        // Reconfigure WG with new keys/addresses (stop and restart)
+        wg::stop_wg_go();
+        sleep(Duration::from_secs(1)).await;
 
-        // check wg handshake and exit if timeout
-        _ = async {
-            uapi.check_wg_connection().await;
-            log::warn!("last handshake timeout");
-        } => {
-            exit_code = ETIMEDOUT;
-        },
+        if let Err(e) = wg::start_wg_go(&name, new_conf.protocol, with_wg_log) {
+            log::error!("failed to restart wg-corplink: {}", e);
+            sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+
+        uapi = wg::UAPIClient { name: name.clone() };
+        if let Err(e) = uapi.config_wg(&new_conf).await {
+            log::error!("failed to reconfigure wg: {}", e);
+            wg::stop_wg_go();
+            sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+
+        log::info!("reconnected successfully!");
+        current_wg_conf = new_conf;
     }
+}
 
-    // shutdown
-    log::info!("disconnecting vpn...");
-    if let Err(e) = c.disconnect_vpn(&wg_conf).await {
-        log::warn!("failed to disconnect vpn: {}", e)
-    };
-
-    wg::stop_wg_go();
-
-    #[cfg(target_os = "macos")]
-    if use_vpn_dns {
-        match dns_manager.restore_dns() {
-            Ok(_) => {}
-            Err(err) => {
-                log::warn!("failed to delete dns: {}", err);
-            }
+async fn send_webhook_notify(url: &str, action: &str) {
+    let body = format!("{{\"action\": \"{}\"}}", action);
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    if let Ok(c) = client {
+        match c.post(url).body(body).send().await {
+            Ok(_) => log::info!("webhook notified: {}", action),
+            Err(e) => log::warn!("webhook notify failed: {}", e),
         }
     }
-
-    log::info!("reach exit");
-    exit(exit_code)
 }
 
 fn check_privilege() {

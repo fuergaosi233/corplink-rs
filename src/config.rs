@@ -47,6 +47,13 @@ pub struct Config {
     pub vpn_server_name: Option<String>,
     pub vpn_select_strategy: Option<String>,
     pub use_vpn_dns: Option<bool>,
+    // proxy mode config
+    pub proxy_port: Option<u16>,
+    pub http_proxy_port: Option<u16>,
+    pub dns_port: Option<u16>,
+    pub proxy_domains: Option<Vec<String>>,
+    pub notify_url: Option<String>,
+    pub auto_reconnect: Option<bool>,
 }
 
 impl fmt::Display for Config {

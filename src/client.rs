@@ -285,16 +285,65 @@ impl Client {
     ) -> Result<String> {
         log::info!("old token is: {token}");
         log::info!("please scan the QR code or visit the following link to auth corplink:\n{url}");
+
+        // Save QR URL to file for external notification
+        let qr_file = "/tmp/corplink-qr.txt";
+        if let Err(e) = std::fs::write(qr_file, url) {
+            log::warn!("failed to save qr url to {}: {}", qr_file, e);
+        } else {
+            log::info!("QR code URL saved to {}", qr_file);
+        }
+
         match TerminalQrCode::from_bytes(url.as_bytes()) {
             Ok(qr) => qr.print(),
             Err(e) => {log::warn!("failed to generate qr code: {e}");}
         }
+
+        // Send webhook notification if configured
+        if let Some(notify_url) = self.conf.notify_url.as_ref().cloned() {
+            let body = format!(
+                "{{\"action\": \"qr_needed\", \"url\": \"{}\", \"token\": \"{}\"}}",
+                url, token
+            );
+            let c = reqwest::Client::builder()
+                .danger_accept_invalid_certs(true)
+                .timeout(std::time::Duration::from_secs(5))
+                .build();
+            if let Ok(client) = c {
+                match client.post(&notify_url).body(body).send().await {
+                    Ok(_) => log::info!("webhook notified for QR auth"),
+                    Err(e) => log::warn!("webhook notify failed: {}", e),
+                }
+            }
+        }
+
         match method {
             PLATFORM_LARK | PLATFORM_OIDC => {
-                log::info!("press enter if you finish auth");
-                let stdin = io::stdin();
-                stdin.lines().next();
-                self.check_tps_token(token).await
+                // Instead of blocking on stdin, poll the token periodically
+                log::info!("waiting for QR scan (polling every 5s, press Ctrl+C to cancel)...");
+                let token_str = token.clone();
+                loop {
+                    // Wait 5 seconds
+                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+
+                    // Try to check if token is confirmed
+                    match self.check_tps_token(&token_str).await {
+                        Ok(uri) => {
+                            log::info!("QR scan confirmed!");
+                            return Ok(uri);
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            // If error indicates "not yet scanned", keep polling
+                            if msg.contains("not") || msg.contains("wait") || msg.contains("pending") {
+                                log::debug!("not scanned yet, retrying...");
+                                continue;
+                            }
+                            // Other errors: return the error
+                            return Err(e);
+                        }
+                    }
+                }
             }
             _ => {
                 // TODO: add all tps login support

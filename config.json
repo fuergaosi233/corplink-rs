@@ -1,0 +1,17 @@
+{
+  "company_name": "bytedance",
+  "username": "gaopengyang@bytedance.com",
+  "password": null,
+  "platform": "lark",
+  "code": "LWMZQV5CCQEF2YZWKQRAW4N7LREZ4VV2",
+  "device_name": "feilian",
+  "device_id": "3937ac519aae7daae2ce82f2b55d8d2c",
+  "public_key": "6dU3hQgcyKnS59orE77u/YoLKpqYcWvOYiTos/SnNQY=",
+  "private_key": "bAkoc2ggZ3LQMcDVdtlxIClcsZingx6MoF4mf8l1zFM=",
+  "server": "https://sealsuite.bytedance.com:443",
+  "interface_name": "utun18",
+  "debug_wg": true,
+  "state": "Login",
+  "vpn_server_name": "CN-LF2",
+  "vpn_select_strategy": "latency"
+}
