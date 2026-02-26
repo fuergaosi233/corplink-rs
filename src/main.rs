@@ -158,11 +158,20 @@ async fn run() -> Result<()> {
     let with_wg_log = conf.debug_wg.unwrap_or_default();
     let notify_url = conf.notify_url.clone();
     let macos_resolver = conf.macos_resolver.unwrap_or(false);
+    let extra_routes = conf.extra_routes.clone().unwrap_or_default();
 
     let mut c = Client::new(conf).context("failed to initialize client")?;
 
     // ---- Initial connect ----
-    let wg_conf = connect_with_retry(&mut c, 5).await?;
+    let mut wg_conf = connect_with_retry(&mut c, 5).await?;
+
+    // Append any extra routes from config (e.g. ByteDance ranges not pushed by server)
+    for r in &extra_routes {
+        if !wg_conf.route.contains(r) {
+            log::info!("adding extra route from config: {}", r);
+            wg_conf.route.push(r.clone());
+        }
+    }
 
     // ---- Start WG ----
     log::info!("starting wg-corplink for {}", &name);
@@ -290,7 +299,7 @@ async fn run() -> Result<()> {
         }
 
         // Reconnect loop
-        let new_conf = loop {
+        let mut new_conf = loop {
             match connect_with_retry(&mut c, 3).await {
                 Ok(conf) => break conf,
                 Err(e) => {
@@ -299,6 +308,12 @@ async fn run() -> Result<()> {
                 }
             }
         };
+        // Re-apply extra routes
+        for r in &extra_routes {
+            if !new_conf.route.contains(r) {
+                new_conf.route.push(r.clone());
+            }
+        }
 
         // Reconfigure WG with new keys/addresses (stop and restart)
         wg::stop_wg_go();

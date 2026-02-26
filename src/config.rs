@@ -56,6 +56,9 @@ pub struct Config {
     pub auto_reconnect: Option<bool>,
     /// Write /etc/resolver/<domain> files on macOS (requires root). Default: false.
     pub macos_resolver: Option<bool>,
+    /// Extra routes/AllowedIPs to add to the WireGuard peer beyond what the server pushes.
+    /// Useful for ByteDance internal ranges not in VPN route list (e.g. "198.18.0.0/15").
+    pub extra_routes: Option<Vec<String>>,
 }
 
 impl fmt::Display for Config {
