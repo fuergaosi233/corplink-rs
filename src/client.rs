@@ -319,28 +319,37 @@ impl Client {
 
         match method {
             PLATFORM_LARK | PLATFORM_OIDC => {
-                // Instead of blocking on stdin, poll the token periodically
-                log::info!("waiting for QR scan (polling every 5s, press Ctrl+C to cancel)...");
+                // Poll until user scans QR code
+                log::info!("waiting for QR scan (polling every 3s)...");
+                log::info!("open this link in Feishu/Lark app to auth:\n  {}", url);
                 let token_str = token.clone();
+                let mut attempts = 0u32;
                 loop {
-                    // Wait 5 seconds
-                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+                    attempts += 1;
 
-                    // Try to check if token is confirmed
                     match self.check_tps_token(&token_str).await {
                         Ok(uri) => {
-                            log::info!("QR scan confirmed!");
+                            log::info!("QR scan confirmed! ✓");
                             return Ok(uri);
                         }
                         Err(e) => {
                             let msg = e.to_string();
-                            // If error indicates "not yet scanned", keep polling
-                            if msg.contains("not") || msg.contains("wait") || msg.contains("pending") {
-                                log::debug!("not scanned yet, retrying...");
-                                continue;
+                            // "用户未登录" / "not logged in" / any auth-pending state → keep waiting
+                            // Only give up on hard errors (invalid token, server error, etc.)
+                            let is_hard_error = msg.contains("invalid token")
+                                || msg.contains("expired")
+                                || msg.contains("过期")
+                                || (attempts > 120); // 6 minutes max
+                            if is_hard_error {
+                                log::error!("auth failed after {} attempts: {}", attempts, msg);
+                                return Err(e);
                             }
-                            // Other errors: return the error
-                            return Err(e);
+                            if attempts % 10 == 0 {
+                                log::info!("still waiting for QR scan ({} attempts)...", attempts);
+                            } else {
+                                log::debug!("waiting for scan: {}", msg);
+                            }
                         }
                     }
                 }

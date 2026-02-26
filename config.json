@@ -13,5 +13,12 @@
   "debug_wg": true,
   "state": "Login",
   "vpn_server_name": "CN-LF2",
-  "vpn_select_strategy": "latency"
+  "vpn_select_strategy": "latency",
+  "use_vpn_dns": null,
+  "proxy_port": null,
+  "http_proxy_port": null,
+  "dns_port": null,
+  "proxy_domains": null,
+  "notify_url": null,
+  "auto_reconnect": null
 }

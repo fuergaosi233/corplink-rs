@@ -108,7 +108,13 @@ impl UAPIClient {
         let data = uapi(buff.as_bytes()).context("call uapi")?;
         let s = String::from_utf8(data).context("failed to decode uapi response")?;
         if !s.contains("errno=0") {
-            return Err(anyhow!("uapi returns unexpected result: {}", s));
+            // errno=-55 on macOS = ENOBUFS, typically from IPv6 address config via ifconfig
+            // not in PATH. The IPv4 tunnel still works — treat as non-fatal warning.
+            if s.contains("errno=-55") || s.contains("errno=55") {
+                log::warn!("uapi IPv6 config warning (non-fatal, IPv4 still works): {}", s.trim());
+            } else {
+                return Err(anyhow!("uapi returns unexpected result: {}", s));
+            }
         }
         Ok(())
     }

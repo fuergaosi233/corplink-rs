@@ -129,7 +129,7 @@ async fn run() -> Result<()> {
     // proxy + dns config
     let socks5_port = conf.proxy_port.unwrap_or(1080);
     let http_port = conf.http_proxy_port;
-    let dns_port = conf.dns_port.unwrap_or(5353);
+    let dns_port = conf.dns_port.unwrap_or(15353);
     let proxy_domains = conf.proxy_domains.clone().unwrap_or_default();
     let auto_reconnect = conf.auto_reconnect.unwrap_or(true);
 
@@ -172,6 +172,13 @@ async fn run() -> Result<()> {
     uapi.config_wg(&wg_conf)
         .await
         .with_context(|| format!("failed to config wg interface for {name}"))?;
+
+    // On macOS, UAPI may fail before adding routes (e.g. IPv6 ifconfig error).
+    // Add IPv4 routes manually to ensure traffic reaches the VPN.
+    add_routes_macos(&name, &wg_conf.route).await;
+
+    // Write /etc/resolver/ entries so macOS routes ByteDance domain DNS to VPN DNS
+    setup_macos_resolver(&wg_conf.dns, &proxy_domains).await;
 
     #[cfg(target_os = "macos")]
     let mut dns_manager = DNSManager::new();
@@ -244,6 +251,7 @@ async fn run() -> Result<()> {
             if let Err(e) = c.disconnect_vpn(&current_wg_conf).await {
                 log::warn!("failed to disconnect vpn: {}", e);
             }
+            cleanup_macos_resolver(&proxy_domains).await;
             wg::stop_wg_go();
             #[cfg(target_os = "macos")]
             if use_vpn_dns {
@@ -302,6 +310,7 @@ async fn run() -> Result<()> {
             sleep(Duration::from_secs(5)).await;
             continue;
         }
+        add_routes_macos(&name, &new_conf.route).await;
 
         log::info!("reconnected successfully!");
         current_wg_conf = new_conf;
@@ -332,7 +341,7 @@ async fn run_proxy_only(conf_file: &str) -> Result<()> {
                 (
                     conf.proxy_port.unwrap_or(1080),
                     conf.http_proxy_port,
-                    conf.dns_port.unwrap_or(5353),
+                    conf.dns_port.unwrap_or(15353),
                     conf.proxy_domains.unwrap_or_default(),
                     vpn_dns,
                 )
@@ -375,6 +384,92 @@ async fn run_proxy_only(conf_file: &str) -> Result<()> {
     log::info!("proxy-only mode: SOCKS5 on {} (no WG, no root needed)", socks5_listen);
     proxy::run_socks5_proxy(socks5_listen).await?;
     Ok(())
+}
+
+const MACOS_RESOLVER_DOMAINS: &[&str] = &[
+    "bytedance.com",
+    "byted.org",
+    "feishu.cn",
+    "larkoffice.com",
+    "byteintl.net",
+    "byteoversea.com",
+    "toutiaoapi.com",
+];
+
+/// Write /etc/resolver/<domain> files to route ByteDance DNS to VPN DNS server on macOS
+async fn setup_macos_resolver(vpn_dns: &str, extra_domains: &[String]) {
+    let dns_ip = vpn_dns.split(':').next().unwrap_or(vpn_dns);
+    let mut all_domains: Vec<&str> = MACOS_RESOLVER_DOMAINS.to_vec();
+    let extra_refs: Vec<&str> = extra_domains.iter().map(|s| s.trim_start_matches('.')).collect();
+    all_domains.extend(extra_refs.iter().copied());
+
+    // Create /etc/resolver/ directory if it doesn't exist
+    if let Err(e) = tokio::fs::create_dir_all("/etc/resolver").await {
+        log::warn!("[resolver] failed to create /etc/resolver/: {}", e);
+        return;
+    }
+
+    for domain in &all_domains {
+        let path = format!("/etc/resolver/{}", domain);
+        let content = format!("nameserver {}\n", dns_ip);
+        match tokio::fs::write(&path, &content).await {
+            Ok(_) => log::info!("[resolver] {} → {}", domain, dns_ip),
+            Err(e) => log::warn!("[resolver] failed to write {}: {}", path, e),
+        }
+    }
+}
+
+async fn cleanup_macos_resolver(extra_domains: &[String]) {
+    let mut all_domains: Vec<&str> = MACOS_RESOLVER_DOMAINS.to_vec();
+    let extra_refs: Vec<&str> = extra_domains.iter().map(|s| s.trim_start_matches('.')).collect();
+    all_domains.extend(extra_refs.iter().copied());
+
+    for domain in &all_domains {
+        let path = format!("/etc/resolver/{}", domain);
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    log::info!("[resolver] cleaned up /etc/resolver/ entries");
+}
+
+/// Manually add routes via macOS `route` command.
+/// Needed when wg-corplink's UAPI fails mid-way (e.g. IPv6 ifconfig not in PATH)
+/// and the `route=` UAPI commands are never executed.
+async fn add_routes_macos(interface: &str, routes: &[String]) {
+    for route in routes {
+        // skip IPv6 routes (contain ':')
+        if route.contains(':') {
+            continue;
+        }
+        let net = if route.contains('/') {
+            route.clone()
+        } else {
+            format!("{}/32", route)
+        };
+
+        let output = tokio::process::Command::new("/sbin/route")
+            .args(["add", "-net", &net, "-interface", interface])
+            .output()
+            .await;
+
+        match output {
+            Ok(o) if o.status.success() => {
+                log::debug!("[route] added {} → {}", net, interface);
+            }
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                // "entry exists" is OK (route already there)
+                if stderr.contains("exists") || stderr.contains("File exists") {
+                    log::debug!("[route] {} already exists", net);
+                } else {
+                    log::warn!("[route] failed to add {} → {}: {}", net, interface, stderr.trim());
+                }
+            }
+            Err(e) => {
+                log::warn!("[route] error adding {}: {}", net, e);
+            }
+        }
+    }
+    log::info!("[route] IPv4 routes added for {}", interface);
 }
 
 async fn send_webhook_notify(url: &str, action: &str) {
